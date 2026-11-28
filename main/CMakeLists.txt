@@ -9,4 +9,5 @@ idf_component_register(
         current_control
         temperature_sensor
         csv_logger
+        serial_export
 )
