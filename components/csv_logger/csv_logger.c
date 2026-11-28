@@ -1,828 +1,689 @@
 #include "csv_logger.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "esp_log.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 
+#ifndef CSV_BASE_PATH
+#define CSV_BASE_PATH         "/spiffs"
+#endif
 
-#define CSV_BASE_PATH           "/spiffs"
-#define CSV_PARTITION_LABEL     "storage"
+#ifndef CSV_PARTITION_LABEL
+#define CSV_PARTITION_LABEL   "storage"
+#endif
 
-#define CSV_MAX_FILES           999
+#define CSV_MAX_FILES         999U
+#define CSV_FLUSH_INTERVAL    10U
+#define CSV_SAFE_USED_PERCENT 75U
 
-/*
- * Faz flush a cada 10 registros.
- *
- * Se o main registrar a cada 500 ms,
- * teremos um flush aproximadamente
- * a cada 5 segundos.
- */
-#define CSV_FLUSH_INTERVAL      10
+static const char *TAG = "CSV_LOGGER";
 
+static FILE *s_file = NULL;
+static bool s_mounted = false;
 
-static const char *TAG =
-    "CSV_LOGGER";
-
-
-static FILE *s_file =
-    NULL;
-
-
-static char s_file_path[64] =
-    {0};
-
-
-/*
- * Buffer para reduzir a quantidade
- * de escritas pequenas na flash.
- */
+static char s_file_path[64] = {0};
 static char s_file_buffer[2048];
 
+static int64_t s_start_us = 0;
+static int64_t s_last_us = 0;
 
-static int64_t s_start_time_us =
-    0;
+static float s_last_current = 0.0f;
+static float s_last_power = 0.0f;
+static bool s_has_last = false;
 
+static double s_charge_ah = 0.0;
+static double s_energy_wh = 0.0;
 
-static int64_t s_last_time_us =
-    0;
+static unsigned int s_records = 0;
 
-
-static float s_previous_current_a =
-    0.0f;
-
-
-static float s_previous_power_w =
-    0.0f;
-
-
-static bool s_has_previous_sample =
-    false;
-
-
-static double s_charge_ah =
-    0.0;
-
-
-static double s_energy_wh =
-    0.0;
-
-
-static unsigned int s_record_count =
-    0;
-
-
-/*
- * ============================================================
- * FORMATA FLOAT COM VIRGULA DECIMAL
- * ============================================================
- *
- * Isso deixa o arquivo mais amigavel
- * para Excel configurado em pt-BR.
- *
- * Exemplo:
- *
- * 1.234 -> 1,234
- */
-static void format_float_ptbr(
-    char *buffer,
-    size_t buffer_size,
+static void num(
+    char *dest,
+    size_t len,
     double value,
     int decimals
 )
 {
-    char format[16];
+    char fmt[16];
 
+    snprintf(fmt, sizeof(fmt), "%%.%df", decimals);
+    snprintf(dest, len, fmt, value);
 
-    snprintf(
-        format,
-        sizeof(format),
-        "%%.%df",
-        decimals
-    );
-
-
-    snprintf(
-        buffer,
-        buffer_size,
-        format,
-        value
-    );
-
-
-    for (
-        char *p = buffer;
-        *p != '\0';
-        p++
-    )
-    {
-        if (*p == '.')
-        {
+    for (char *p = dest; *p; ++p) {
+        if (*p == '.') {
             *p = ',';
         }
     }
 }
 
-
-/*
- * ============================================================
- * CRIA NOME AUTOMATICO
- * ============================================================
- *
- * Procura:
- *
- * ensaio_001.csv
- * ensaio_002.csv
- * ...
- *
- * e utiliza o primeiro que ainda
- * nao existir.
- */
-static esp_err_t create_new_filename(void)
+static esp_err_t mount_storage(void)
 {
-    struct stat st;
-
-
-    for (
-        int i = 1;
-        i <= CSV_MAX_FILES;
-        i++
-    )
-    {
-        snprintf(
-            s_file_path,
-            sizeof(s_file_path),
-            CSV_BASE_PATH "/ensaio_%03d.csv",
-            i
-        );
-
-
-        if (
-            stat(
-                s_file_path,
-                &st
-            ) != 0
-        )
-        {
-            return ESP_OK;
-        }
+    if (s_mounted) {
+        return ESP_OK;
     }
 
+    esp_vfs_spiffs_conf_t cfg = {
+        .base_path = CSV_BASE_PATH,
+        .partition_label = CSV_PARTITION_LABEL,
+        .max_files = 5,
+        .format_if_mount_failed = false
+    };
+
+    esp_err_t ret = esp_vfs_spiffs_register(&cfg);
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(
+            TAG,
+            "Nao montou SPIFFS: %s (sem formatacao)",
+            esp_err_to_name(ret)
+        );
+        return ret;
+    }
+
+    s_mounted = true;
+    return ESP_OK;
+}
+
+esp_err_t csv_logger_storage_info(
+    size_t *total,
+    size_t *used
+)
+{
+    if (!s_mounted) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!total || !used) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return esp_spiffs_info(
+        CSV_PARTITION_LABEL,
+        total,
+        used
+    );
+}
+
+esp_err_t csv_logger_print_storage_status(void)
+{
+    size_t total = 0;
+    size_t used = 0;
+
+    esp_err_t ret = csv_logger_storage_info(
+        &total,
+        &used
+    );
+
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    unsigned int pct = total
+        ? (unsigned int)(100ULL * used / total)
+        : 100U;
+
+    ESP_LOGI(
+        TAG,
+        "SPIFFS: total=%u, usado=%u, livre=%u (%u%%)",
+        (unsigned int)total,
+        (unsigned int)used,
+        (unsigned int)((total >= used) ? total - used : 0),
+        pct
+    );
+
+    return ESP_OK;
+}
+
+static esp_err_t check_free_space(void)
+{
+    size_t total = 0;
+    size_t used = 0;
+
+    esp_err_t ret = csv_logger_storage_info(
+        &total,
+        &used
+    );
+
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    if (
+        total == 0 ||
+        100ULL * used >=
+            (uint64_t)CSV_SAFE_USED_PERCENT * total
+    ) {
+        ESP_LOGE(
+            TAG,
+            "SPIFFS acima do limite de %u%% (%u/%u bytes)",
+            CSV_SAFE_USED_PERCENT,
+            (unsigned int)used,
+            (unsigned int)total
+        );
+
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
+}
+
+static esp_err_t path_from_number(
+    unsigned int number,
+    char *out,
+    size_t out_len
+)
+{
+    if (number == 0 || number > CSV_MAX_FILES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    int n = snprintf(
+        out,
+        out_len,
+        CSV_BASE_PATH "/ensaio_%03u.csv",
+        number
+    );
+
+    return (
+        n < 0 || (size_t)n >= out_len
+    ) ? ESP_ERR_INVALID_SIZE : ESP_OK;
+}
+
+static esp_err_t choose_filename(void)
+{
+    struct stat info;
+
+    for (unsigned int i = 1; i <= CSV_MAX_FILES; i++) {
+
+        esp_err_t ret = path_from_number(
+            i,
+            s_file_path,
+            sizeof(s_file_path)
+        );
+
+        if (ret != ESP_OK) {
+            return ret;
+        }
+
+        errno = 0;
+
+        if (stat(s_file_path, &info) == 0) {
+            continue;
+        }
+
+        if (errno == ENOENT) {
+            return ESP_OK;
+        }
+
+        ESP_LOGE(
+            TAG,
+            "stat(%s): errno=%d (%s)",
+            s_file_path,
+            errno,
+            strerror(errno)
+        );
+
+        return ESP_FAIL;
+    }
 
     return ESP_ERR_NO_MEM;
 }
 
-
-/*
- * ============================================================
- * INICIALIZACAO
- * ============================================================
- */
 esp_err_t csv_logger_init(void)
 {
-    /*
-     * Configuracao SPIFFS.
-     */
-    esp_vfs_spiffs_conf_t conf = {
-        .base_path =
-            CSV_BASE_PATH,
-
-        .partition_label =
-            CSV_PARTITION_LABEL,
-
-        .max_files =
-            5,
-
-        .format_if_mount_failed =
-            true,
-    };
-
-
-    esp_err_t ret =
-        esp_vfs_spiffs_register(
-            &conf
-        );
-
-
-    if (ret != ESP_OK)
-    {
-        ESP_LOGE(
-            TAG,
-            "Falha ao montar SPIFFS: %s",
-            esp_err_to_name(ret)
-        );
-
-
-        return ret;
-    }
-
-
-    /*
-     * Mostra informacoes da memoria.
-     */
-    size_t total_bytes =
-        0;
-
-
-    size_t used_bytes =
-        0;
-
-
-    ret =
-        esp_spiffs_info(
-            CSV_PARTITION_LABEL,
-            &total_bytes,
-            &used_bytes
-        );
-
-
-    if (ret == ESP_OK)
-    {
-        ESP_LOGI(
-            TAG,
-            "SPIFFS: total = %u bytes | usado = %u bytes",
-            (unsigned int)total_bytes,
-            (unsigned int)used_bytes
-        );
-    }
-
-
-    /*
-     * Gera nome automatico.
-     */
-    ret =
-        create_new_filename();
-
-
-    if (ret != ESP_OK)
-    {
-        ESP_LOGE(
-            TAG,
-            "Nao foi possivel criar novo nome de arquivo"
-        );
-
-
-        return ret;
-    }
-
-
-    /*
-     * Cria arquivo.
-     */
-    s_file =
-        fopen(
-            s_file_path,
-            "w"
-        );
-
-
-    if (s_file == NULL)
-    {
-        ESP_LOGE(
-            TAG,
-            "Falha ao criar %s",
-            s_file_path
-        );
-
-
-        return ESP_FAIL;
-    }
-
-
-    /*
-     * Bufferiza a escrita.
-     */
-    setvbuf(
-        s_file,
-        s_file_buffer,
-        _IOFBF,
-        sizeof(s_file_buffer)
-    );
-
-
-    /*
-     * Cabecalho.
-     *
-     * Separador = ;
-     * Decimal = ,
-     *
-     * Isso funciona bem no Excel pt-BR.
-     */
-    fprintf(
-        s_file,
-
-        "tempo_s;"
-        "tensao_bateria_V;"
-        "corrente_A;"
-        "corrente_ref_A;"
-        "potencia_W;"
-        "temperatura_C;"
-        "umidade_pct;"
-        "DAC;"
-        "Vdac_V;"
-        "Vref_V;"
-        "carga_Ah;"
-        "energia_Wh\n"
-    );
-
-
-    fflush(
-        s_file
-    );
-
-
-    /*
-     * Inicializa integradores.
-     */
-    s_start_time_us =
-        esp_timer_get_time();
-
-
-    s_last_time_us =
-        s_start_time_us;
-
-
-    s_previous_current_a =
-        0.0f;
-
-
-    s_previous_power_w =
-        0.0f;
-
-
-    s_has_previous_sample =
-        false;
-
-
-    s_charge_ah =
-        0.0;
-
-
-    s_energy_wh =
-        0.0;
-
-
-    s_record_count =
-        0;
-
-
-    ESP_LOGI(
-        TAG,
-        "Novo ensaio: %s",
-        s_file_path
-    );
-
-
-    return ESP_OK;
-}
-
-
-/*
- * ============================================================
- * REGISTRO DE DADOS
- * ============================================================
- */
-esp_err_t csv_logger_log(
-    float voltage_v,
-    float current_a,
-    float current_reference_a,
-    float temperature_c,
-    float humidity_percent,
-    bool temperature_valid,
-    uint8_t dac_value,
-    float vdac_v,
-    float vref_v
-)
-{
-    if (s_file == NULL)
-    {
+    if (s_file) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    esp_err_t ret = mount_storage();
 
-    int64_t now_us =
-        esp_timer_get_time();
-
-
-    double elapsed_s =
-        (
-            now_us -
-            s_start_time_us
-        )
-        / 1000000.0;
-
-
-    /*
-     * Potencia instantanea entregue
-     * pela bateria.
-     */
-    float power_w =
-        voltage_v *
-        current_a;
-
-
-    /*
-     * Integracao temporal.
-     *
-     * Utilizamos regra trapezoidal
-     * entre duas amostras consecutivas.
-     */
-    if (s_has_previous_sample)
-    {
-        double dt_h =
-            (
-                now_us -
-                s_last_time_us
-            )
-            /
-            3600000000.0;
-
-
-        double average_current_a =
-            (
-                s_previous_current_a +
-                current_a
-            )
-            / 2.0;
-
-
-        double average_power_w =
-            (
-                s_previous_power_w +
-                power_w
-            )
-            / 2.0;
-
-
-        /*
-         * Ah acumulados.
-         */
-        s_charge_ah +=
-            average_current_a *
-            dt_h;
-
-
-        /*
-         * Wh acumulados.
-         */
-        s_energy_wh +=
-            average_power_w *
-            dt_h;
+    if (ret != ESP_OK) {
+        return ret;
     }
 
+    (void)csv_logger_print_storage_status();
 
-    /*
-     * Atualiza estado para
-     * proxima integracao.
-     */
-    s_previous_current_a =
-        current_a;
+    ret = check_free_space();
 
-
-    s_previous_power_w =
-        power_w;
-
-
-    s_last_time_us =
-        now_us;
-
-
-    s_has_previous_sample =
-        true;
-
-
-    /*
-     * Strings formatadas
-     * com virgula decimal.
-     */
-    char tempo[24];
-    char tensao[24];
-    char corrente[24];
-    char corrente_ref[24];
-    char potencia[24];
-
-    char temperatura[24];
-    char umidade[24];
-
-    char vdac[24];
-    char vref[24];
-
-    char carga[24];
-    char energia[24];
-
-
-    format_float_ptbr(
-        tempo,
-        sizeof(tempo),
-        elapsed_s,
-        3
-    );
-
-
-    format_float_ptbr(
-        tensao,
-        sizeof(tensao),
-        voltage_v,
-        4
-    );
-
-
-    format_float_ptbr(
-        corrente,
-        sizeof(corrente),
-        current_a,
-        4
-    );
-
-
-    format_float_ptbr(
-        corrente_ref,
-        sizeof(corrente_ref),
-        current_reference_a,
-        4
-    );
-
-
-    format_float_ptbr(
-        potencia,
-        sizeof(potencia),
-        power_w,
-        4
-    );
-
-
-    if (temperature_valid)
-    {
-        format_float_ptbr(
-            temperatura,
-            sizeof(temperatura),
-            temperature_c,
-            2
-        );
-
-
-        format_float_ptbr(
-            umidade,
-            sizeof(umidade),
-            humidity_percent,
-            2
-        );
-    }
-    else
-    {
-        temperatura[0] =
-            '\0';
-
-
-        umidade[0] =
-            '\0';
+    if (ret != ESP_OK) {
+        return ret;
     }
 
+    ret = choose_filename();
 
-    format_float_ptbr(
-        vdac,
-        sizeof(vdac),
-        vdac_v,
-        4
-    );
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
+    errno = 0;
 
-    format_float_ptbr(
-        vref,
-        sizeof(vref),
-        vref_v,
-        4
-    );
+    s_file = fopen(s_file_path, "w");
 
-
-    format_float_ptbr(
-        carga,
-        sizeof(carga),
-        s_charge_ah,
-        6
-    );
-
-
-    format_float_ptbr(
-        energia,
-        sizeof(energia),
-        s_energy_wh,
-        6
-    );
-
-
-    /*
-     * Escreve uma linha.
-     */
-    int result =
-        fprintf(
-            s_file,
-
-            "%s;"
-            "%s;"
-            "%s;"
-            "%s;"
-            "%s;"
-            "%s;"
-            "%s;"
-            "%u;"
-            "%s;"
-            "%s;"
-            "%s;"
-            "%s\n",
-
-            tempo,
-            tensao,
-            corrente,
-            corrente_ref,
-            potencia,
-            temperatura,
-            umidade,
-            dac_value,
-            vdac,
-            vref,
-            carga,
-            energia
-        );
-
-
-    if (result < 0)
-    {
+    if (!s_file) {
         ESP_LOGE(
             TAG,
-            "Erro ao gravar CSV"
+            "fopen(%s): errno=%d (%s)",
+            s_file_path,
+            errno,
+            strerror(errno)
         );
-
 
         return ESP_FAIL;
     }
 
-
-    s_record_count++;
-
-
-    /*
-     * Flush periodico.
-     *
-     * Evita gravar a cada linha,
-     * mas tambem reduz a quantidade
-     * de dados perdidos caso a
-     * alimentacao seja interrompida.
-     */
     if (
-        s_record_count %
-        CSV_FLUSH_INTERVAL == 0
-    )
-    {
-        fflush(
-            s_file
+        setvbuf(
+            s_file,
+            s_file_buffer,
+            _IOFBF,
+            sizeof(s_file_buffer)
+        ) != 0
+    ) {
+        ESP_LOGE(
+            TAG,
+            "Falha ao configurar buffer do CSV"
         );
+
+        (void)fclose(s_file);
+        s_file = NULL;
+
+        return ESP_FAIL;
     }
 
+    int n = fprintf(
+        s_file,
+        "tempo_s;tensao_bateria_V;corrente_A;"
+        "corrente_ref_A;potencia_W;"
+        "temperatura_C;umidade_pct;DAC;"
+        "Vdac_V;Vref_V;carga_Ah;energia_Wh\n"
+    );
+
+    if (n < 0 || fflush(s_file) != 0) {
+        ESP_LOGE(
+            TAG,
+            "Falha no cabecalho CSV: errno=%d (%s)",
+            errno,
+            strerror(errno)
+        );
+
+        (void)fclose(s_file);
+        s_file = NULL;
+
+        return ESP_FAIL;
+    }
+
+    s_start_us = esp_timer_get_time();
+    s_last_us = s_start_us;
+
+    s_has_last = false;
+    s_last_current = 0.0f;
+    s_last_power = 0.0f;
+
+    s_charge_ah = 0.0;
+    s_energy_wh = 0.0;
+
+    s_records = 0;
+
+    ESP_LOGI(TAG, "Novo ensaio: %s", s_file_path);
 
     return ESP_OK;
 }
 
-
-/*
- * ============================================================
- * FLUSH
- * ============================================================
- */
 esp_err_t csv_logger_flush(void)
 {
-    if (s_file == NULL)
-    {
+    if (!s_file) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    errno = 0;
 
-    if (
-        fflush(
-            s_file
-        ) != 0
-    )
-    {
+    if (fflush(s_file) != 0 || ferror(s_file)) {
+        ESP_LOGE(
+            TAG,
+            "Erro no fflush: errno=%d (%s)",
+            errno,
+            strerror(errno)
+        );
+
         return ESP_FAIL;
     }
 
+    return check_free_space();
+}
+
+esp_err_t csv_logger_log(
+    float v,
+    float i,
+    float iref,
+    float temp,
+    float humidity,
+    bool temp_valid,
+    uint8_t dac,
+    float vdac,
+    float vref
+)
+{
+    if (!s_file) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int64_t now_us = esp_timer_get_time();
+
+    double time_s =
+        (now_us - s_start_us) / 1000000.0;
+
+    float power = v * i;
+
+    if (s_has_last) {
+        double dt_h =
+            (now_us - s_last_us) / 3600000000.0;
+
+        s_charge_ah +=
+            0.5 * (s_last_current + i) * dt_h;
+
+        s_energy_wh +=
+            0.5 * (s_last_power + power) * dt_h;
+    }
+
+    s_last_us = now_us;
+    s_last_current = i;
+    s_last_power = power;
+    s_has_last = true;
+
+    char t[24], bv[24], bi[24], ref[24];
+    char pw[24], tc[24], hu[24];
+    char dv[24], rv[24], ah[24], wh[24];
+
+    num(t, sizeof(t), time_s, 3);
+    num(bv, sizeof(bv), v, 4);
+    num(bi, sizeof(bi), i, 4);
+    num(ref, sizeof(ref), iref, 4);
+    num(pw, sizeof(pw), power, 4);
+
+    num(dv, sizeof(dv), vdac, 4);
+    num(rv, sizeof(rv), vref, 4);
+
+    num(ah, sizeof(ah), s_charge_ah, 6);
+    num(wh, sizeof(wh), s_energy_wh, 6);
+
+    if (temp_valid) {
+        num(tc, sizeof(tc), temp, 2);
+        num(hu, sizeof(hu), humidity, 2);
+    } else {
+        tc[0] = 0;
+        hu[0] = 0;
+    }
+
+    errno = 0;
+
+    int n = fprintf(
+        s_file,
+        "%s;%s;%s;%s;%s;%s;%s;%u;%s;%s;%s;%s\n",
+        t,
+        bv,
+        bi,
+        ref,
+        pw,
+        tc,
+        hu,
+        (unsigned int)dac,
+        dv,
+        rv,
+        ah,
+        wh
+    );
+
+    if (n < 0 || ferror(s_file)) {
+        ESP_LOGE(
+            TAG,
+            "Erro de escrita CSV: errno=%d (%s)",
+            errno,
+            strerror(errno)
+        );
+
+        return ESP_FAIL;
+    }
+
+    s_records++;
+
+    if (s_records % CSV_FLUSH_INTERVAL == 0U) {
+        return csv_logger_flush();
+    }
 
     return ESP_OK;
 }
 
+esp_err_t csv_logger_close(void)
+{
+    if (!s_file) {
+        return ESP_OK;
+    }
 
-/*
- * ============================================================
- * RETORNA CAMINHO
- * ============================================================
- */
+    FILE *f = s_file;
+    s_file = NULL;
+
+    errno = 0;
+
+    int flush_ret = fflush(f);
+    int flush_errno = errno;
+
+    errno = 0;
+
+    int close_ret = fclose(f);
+    int close_errno = errno;
+
+    if (flush_ret || close_ret) {
+        ESP_LOGE(
+            TAG,
+            "Erro ao fechar CSV "
+            "(flush=%d/errno=%d, close=%d/errno=%d)",
+            flush_ret,
+            flush_errno,
+            close_ret,
+            close_errno
+        );
+
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "CSV fechado: %s", s_file_path);
+
+    return ESP_OK;
+}
+
 const char *csv_logger_get_path(void)
 {
     return s_file_path;
 }
 
-
-/*
- * ============================================================
- * FECHA ARQUIVO
- * ============================================================
- */
-esp_err_t csv_logger_close(void)
+static esp_err_t print_file(const char *path)
 {
-    if (s_file == NULL)
-    {
-        return ESP_OK;
+    if (!s_mounted) {
+        return ESP_ERR_INVALID_STATE;
     }
 
+    errno = 0;
 
-    fflush(
-        s_file
+    FILE *f = fopen(path, "r");
+
+    if (!f) {
+        ESP_LOGE(
+            TAG,
+            "Nao pode abrir %s: errno=%d (%s)",
+            path,
+            errno,
+            strerror(errno)
+        );
+
+        return ESP_FAIL;
+    }
+
+    printf("\n===== CSV_BEGIN %s =====\n", path);
+
+    char line[256];
+
+    while (fgets(line, sizeof(line), f)) {
+        fputs(line, stdout);
+    }
+
+    int read_err = ferror(f);
+    int close_err = fclose(f);
+
+    printf("===== CSV_END %s =====\n", path);
+
+    return (read_err || close_err)
+        ? ESP_FAIL
+        : ESP_OK;
+}
+
+esp_err_t csv_logger_dump_to_console(void)
+{
+    if (!s_file_path[0]) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_file) {
+        esp_err_t ret = csv_logger_flush();
+
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+
+    return print_file(s_file_path);
+}
+
+esp_err_t csv_logger_dump_number(unsigned int number)
+{
+    if (s_file) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char path[64];
+
+    esp_err_t ret = path_from_number(
+        number,
+        path,
+        sizeof(path)
     );
 
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
-    fclose(
-        s_file
-    );
+    return print_file(path);
+}
 
+esp_err_t csv_logger_list_files(void)
+{
+    if (!s_mounted) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
-    s_file =
-        NULL;
+    DIR *dir = opendir(CSV_BASE_PATH);
 
+    if (!dir) {
+        ESP_LOGE(
+            TAG,
+            "Falha ao listar SPIFFS: %s",
+            strerror(errno)
+        );
 
-    ESP_LOGI(
-        TAG,
-        "Arquivo salvo: %s",
-        s_file_path
-    );
+        return ESP_FAIL;
+    }
 
+    printf("\nArquivos no SPIFFS:\n");
+
+    unsigned int count = 0;
+    struct dirent *e;
+
+    while ((e = readdir(dir)) != NULL) {
+
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+
+        char path[96];
+
+        int n = snprintf(
+            path,
+            sizeof(path),
+            CSV_BASE_PATH "/%s",
+            e->d_name
+        );
+
+        if (n < 0 || (size_t)n >= sizeof(path)) {
+            continue;
+        }
+
+        struct stat st;
+
+        if (stat(path, &st) == 0) {
+            printf(
+                "  %-30s %lu bytes\n",
+                e->d_name,
+                (unsigned long)st.st_size
+            );
+        } else {
+            printf(
+                "  %-30s (sem tamanho)\n",
+                e->d_name
+            );
+        }
+
+        count++;
+    }
+
+    closedir(dir);
+
+    printf("Total: %u arquivo(s)\n", count);
 
     return ESP_OK;
 }
 
-
-/*
- * ============================================================
- * EXPORTA PARA TERMINAL
- * ============================================================
- */
-esp_err_t csv_logger_dump_to_console(void)
+esp_err_t csv_logger_delete_number(unsigned int number)
 {
-    if (s_file != NULL)
-    {
-        fflush(
-            s_file
-        );
+    if (!s_mounted || s_file) {
+        return ESP_ERR_INVALID_STATE;
     }
 
+    char path[64];
 
-    FILE *file =
-        fopen(
-            s_file_path,
-            "r"
+    esp_err_t ret = path_from_number(
+        number,
+        path,
+        sizeof(path)
+    );
+
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    errno = 0;
+
+    if (unlink(path) != 0) {
+        ESP_LOGE(
+            TAG,
+            "Falha ao excluir %s: errno=%d (%s)",
+            path,
+            errno,
+            strerror(errno)
         );
 
-
-    if (file == NULL)
-    {
         return ESP_FAIL;
     }
 
-
-    printf(
-        "\n===== CSV_BEGIN =====\n"
+    ESP_LOGW(
+        TAG,
+        "EXCLUIDO POR COMANDO EXPLICITO: %s",
+        path
     );
 
-
-    char line[256];
-
-
-    while (
-        fgets(
-            line,
-            sizeof(line),
-            file
-        ) != NULL
-    )
-    {
-        printf(
-            "%s",
-            line
-        );
-    }
-
-
-    printf(
-        "===== CSV_END =====\n"
-    );
-
-
-    fclose(
-        file
-    );
-
-
-    return ESP_OK;
+    return csv_logger_print_storage_status();
 }
