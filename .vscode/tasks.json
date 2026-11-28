@@ -1,0 +1,51 @@
+
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "ESP32: SPIFFS - backup e limpeza (menu)",
+      "type": "process",
+      "command": "C:\\Espressif\\tools\\python\\v6.0.2\\venv\\Scripts\\python.exe",
+      "args": [
+        "-u",
+        "${workspaceFolder}/tools/spiffs_manager.py",
+        "--port",
+        "COM3",
+        "--action",
+        "${input:spiffsAction}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "spiffsAction",
+      "type": "pickString",
+      "description": "Selecione a operacao do SPIFFS",
+      "default": "list",
+      "options": [
+        {
+          "label": "Listar ensaios",
+          "value": "list"
+        },
+        {
+          "label": "Fazer backup binario",
+          "value": "backup"
+        },
+        {
+          "label": "Fazer backup e apagar ensaios",
+          "value": "backup-clean"
+        }
+      ]
+    }
+  ]
+}
