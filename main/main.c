@@ -69,7 +69,7 @@ void app_main(void)
         voltage_get_adc_handle();
 
     ESP_ERROR_CHECK(current_baterry_init(adc_handle));
-    ESP_ERROR_CHECK(temperature_sensor_init());
+    //ESP_ERROR_CHECK(temperature_sensor_init());
     ESP_ERROR_CHECK(current_control_init());
 
     /* Nao iniciar descarga sem CSV gravavel. */
@@ -213,13 +213,12 @@ void app_main(void)
         }
 
         current_control_update(ibat);
-
+        /*
         temperature_counter++;
 
         if (temperature_counter >= TEMPERATURE_READ_DIVIDER) {
 
-            temperature_counter = 0;
-
+            temperature_counter = 0;  
             if (temperature_sensor_read(
                     &temperature_c,
                     &humidity_percent
@@ -227,8 +226,9 @@ void app_main(void)
 
                 temperature_valid = true;
             }
+            
         }
-
+        */
         data_log_counter++;
 
         if (data_log_counter >= DATA_LOG_DIVIDER) {
